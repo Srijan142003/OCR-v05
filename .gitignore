@@ -1,0 +1,20 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Datasets & Heavy Checkpoints (keep exported weights/*.bin tracked)
+data/
+raw_data/
+*.pt
+*.pth
+*.keras
+
+# Rust
+rust/target/
+**/*.rs.bk
+
+# OS / Editor
+.DS_Store
+.vscode/
