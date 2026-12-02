@@ -1,7 +1,6 @@
 import glob
 import math
 import random
-from pathlib import Path
 
 import cv2
 import numpy as np
@@ -13,8 +12,6 @@ from torchvision import datasets
 from vocab import CHARS, encode_text
 
 IMG_HEIGHT = 64
-
-# Standard EMNIST ByClass 62-character label mapping (0-9, A-Z, a-z)
 EMNIST_BYCLASS_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 
@@ -28,7 +25,7 @@ def find_system_fonts() -> list[str]:
 
 
 def generate_random_expression() -> str:
-    mode = random.choices(["math", "alnum_code", "words"], weights=[0.45, 0.25, 0.30])[0]
+    mode = random.choices(["math", "alnum_code", "words", "hard_twins"], weights=[0.42, 0.22, 0.24, 0.12])[0]
 
     if mode == "math":
         vars_pool = ["x", "y", "z", "a", "b", "c", "n", "t", "θ", "π"]
@@ -42,6 +39,11 @@ def generate_random_expression() -> str:
             lambda: f"{random.randint(10, 999)} {random.choice(['+', '-', '*', '/'])} {random.randint(1, 99)} = {random.randint(1, 999)}",
         ]
         return random.choice(templates)()
+
+    elif mode == "hard_twins":
+        twins = ["0O0o", "1lI1i", "5S5s", "2Z2z", "8B8", "6G6", "9g9", "uvUV", "rn m"]
+        chunks = [random.choice(twins) for _ in range(random.randint(2, 3))]
+        return " ".join(chunks)
 
     elif mode == "alnum_code":
         length = random.randint(5, 14)
@@ -81,7 +83,6 @@ class HybridOCRDataset(Dataset):
         if use_emnist:
             try:
                 ds = datasets.EMNIST(root=data_dir, split="byclass", train=True, download=True)
-                # EMNIST images are transposed by default; fix orientation once in memory
                 self.emnist_imgs = ds.data.numpy().transpose(0, 2, 1)
                 self.emnist_labels = ds.targets.numpy()
                 print(f"Loaded {len(self.emnist_imgs):,} real EMNIST handwritten character samples.")
@@ -92,27 +93,23 @@ class HybridOCRDataset(Dataset):
         return self.num_samples
 
     def _render_emnist_sequence(self) -> tuple[np.ndarray, str]:
-        """Stitch 4 to 14 real handwritten characters with random spacing & vertical jitter."""
-        seq_len = random.randint(4, 14)
+        seq_len = random.randint(4, 15)
         indices = np.random.randint(0, len(self.emnist_imgs), size=seq_len)
         strips = []
         chars = []
 
         for idx in indices:
-            # 15% chance to insert a blank space
-            if chars and chars[-1] != " " and random.random() < 0.15:
+            if chars and chars[-1] != " " and random.random() < 0.16:
                 strips.append(np.zeros((28, random.randint(10, 18)), dtype=np.uint8))
                 chars.append(" ")
 
-            ch_img = self.emnist_imgs[idx]  # 28x28, white ink on black bg
+            ch_img = self.emnist_imgs[idx]
             ch_char = EMNIST_BYCLASS_CHARS[int(self.emnist_labels[idx])]
 
-            # Crop tight horizontally around ink
             cols = np.where(ch_img.max(axis=0) > 20)[0]
             if len(cols) > 0:
                 ch_img = ch_img[:, max(0, cols[0] - 1) : min(28, cols[-1] + 2)]
 
-            # Random vertical shift (-2 to +2 px)
             shift_y = random.randint(-2, 2)
             M = np.float32([[1, 0, 0], [0, 1, shift_y]])
             ch_img = cv2.warpAffine(ch_img, M, (ch_img.shape[1], 28), borderValue=0)
@@ -122,8 +119,15 @@ class HybridOCRDataset(Dataset):
             chars.append(ch_char)
 
         line = np.concatenate(strips, axis=1)
-        # Pad top/bottom to match font vertical margins
         line = np.pad(line, ((6, 6), (8, 8)), mode="constant", constant_values=0)
+
+        if random.random() < 0.45:
+            k = random.choice([2, 3])
+            kernel = np.ones((k, k), np.uint8)
+            line = cv2.dilate(line, kernel, iterations=1) if random.random() < 0.6 else cv2.erode(line, kernel, iterations=1)
+
+        if random.random() < 0.35:
+            line = cv2.GaussianBlur(line, (3, 3), 0)
 
         h, w = line.shape
         new_w = max(16, int(math.ceil((w * (self.img_height / float(h))) / 4.0) * 4))
@@ -179,7 +183,7 @@ class HybridOCRDataset(Dataset):
         return (255.0 - arr.astype(np.float32)) / 255.0
 
     def __getitem__(self, idx: int):
-        if self.emnist_imgs is not None and random.random() < 0.40:
+        if self.emnist_imgs is not None and random.random() < 0.65:
             img, text = self._render_emnist_sequence()
         else:
             text = generate_random_expression()
@@ -190,7 +194,6 @@ class HybridOCRDataset(Dataset):
         return img_tensor, target, text
 
 
-# Keep alias for backwards compatibility
 SyntheticOCRDataset = HybridOCRDataset
 
 

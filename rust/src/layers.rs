@@ -196,7 +196,7 @@ pub fn forward_crnn(img: &Tensor3D, weights: &CrnnWeights) -> String {
     let x = maxpool2d(&x, 2, 2);
 
     let x = conv2d_relu(&x, &weights.convs[1], 1, 1);
-    let x = maxpool2d(&x, 2, 2);
+    let x = maxpool2d(&x, 2, 1);
 
     let x = conv2d_relu(&x, &weights.convs[2], 1, 1);
     let x = maxpool2d(&x, 2, 1);

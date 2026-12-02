@@ -79,7 +79,7 @@ def numpy_forward(img: np.ndarray, weights: dict[str, np.ndarray]) -> np.ndarray
     x = maxpool2d_np(x, 2, 2)
 
     x = conv2d_relu_np(x, weights["conv1.weight"], weights["conv1.bias"], pad=(1, 1))
-    x = maxpool2d_np(x, 2, 2)
+    x = maxpool2d_np(x, 2, 1)
 
     x = conv2d_relu_np(x, weights["conv2.weight"], weights["conv2.bias"], pad=(1, 1))
     x = maxpool2d_np(x, 2, 1)

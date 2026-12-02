@@ -1,6 +1,5 @@
 import argparse
 import time
-from pathlib import Path
 
 import jiwer
 import torch
@@ -21,14 +20,13 @@ def evaluate(model: nn.Module, loader: DataLoader, criterion: nn.Module, device:
         for imgs, targets, input_widths, target_lengths, texts in loader:
             imgs = imgs.to(device)
             targets = targets.to(device)
-            input_lengths = (input_widths // 4).to(device)
+            input_lengths = (input_widths // 2).to(device)
             target_lengths = target_lengths.to(device)
 
             log_probs = model(imgs)
             loss = criterion(log_probs, targets, input_lengths, target_lengths)
             total_loss += loss.item()
 
-            # Greedy decode: (T, B, C) -> argmax over C -> (B, T)
             preds = log_probs.argmax(dim=-1).transpose(0, 1).cpu().tolist()
             for seq, valid_len, gt_text in zip(preds, input_lengths.tolist(), texts):
                 decoded = decode_ctc_greedy(seq[:valid_len])
@@ -42,17 +40,18 @@ def evaluate(model: nn.Module, loader: DataLoader, criterion: nn.Module, device:
 
 def main():
     parser = argparse.ArgumentParser(description="Train CRNN OCR from scratch")
-    parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--batch-size", type=int, default=64)
-    parser.add_argument("--train-samples", type=int, default=32000)
-    parser.add_argument("--val-samples", type=int, default=2000)
-    parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--epochs", type=int, default=40)
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--train-samples", type=int, default=64000)
+    parser.add_argument("--val-samples", type=int, default=4000)
+    parser.add_argument("--lr", type=float, default=1.2e-3)
+    parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--out", type=str, default="best_model.pt")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Training on device: {device}")
+    num_gpus = torch.cuda.device_count()
+    print(f"Training on device: {device} (GPUs detected: {num_gpus})")
 
     train_ds = SyntheticOCRDataset(num_samples=args.train_samples)
     val_ds = SyntheticOCRDataset(num_samples=args.val_samples)
@@ -64,6 +63,7 @@ def main():
         num_workers=args.workers,
         collate_fn=ctc_collate_fn,
         pin_memory=(device.type == "cuda"),
+        persistent_workers=(args.workers > 0),
     )
     val_loader = DataLoader(
         val_ds,
@@ -71,9 +71,14 @@ def main():
         shuffle=False,
         num_workers=args.workers,
         collate_fn=ctc_collate_fn,
+        persistent_workers=(args.workers > 0),
     )
 
     model = CRNN().to(device)
+    if num_gpus > 1:
+        print(f"Wrapping CRNN in DataParallel across {num_gpus} GPUs")
+        model = nn.DataParallel(model, dim=0)
+
     criterion = nn.CTCLoss(blank=BLANK_IDX, zero_infinity=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
@@ -89,7 +94,7 @@ def main():
         for step, (imgs, targets, input_widths, target_lengths, _) in enumerate(train_loader, 1):
             imgs = imgs.to(device)
             targets = targets.to(device)
-            input_lengths = (input_widths // 4).to(device)
+            input_lengths = (input_widths // 2).to(device)
             target_lengths = target_lengths.to(device)
 
             optimizer.zero_grad(set_to_none=True)
@@ -117,7 +122,8 @@ def main():
 
         if val_cer < best_cer:
             best_cer = val_cer
-            torch.save(model.state_dict(), args.out)
+            raw_model = model.module if isinstance(model, nn.DataParallel) else model
+            torch.save(raw_model.state_dict(), args.out)
             print(f"  [*] Saved new best checkpoint to {args.out} (CER: {best_cer * 100:.2f}%)")
 
 
