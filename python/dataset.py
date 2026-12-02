@@ -1,6 +1,6 @@
+import glob
 import math
 import random
-import glob
 from pathlib import Path
 
 import cv2
@@ -8,10 +8,14 @@ import numpy as np
 import torch
 from PIL import Image, ImageDraw, ImageFont
 from torch.utils.data import Dataset
+from torchvision import datasets
 
 from vocab import CHARS, encode_text
 
-IMG_HEIGHT = 64  # Fixed height for CRNN; width scales proportionally
+IMG_HEIGHT = 64
+
+# Standard EMNIST ByClass 62-character label mapping (0-9, A-Z, a-z)
+EMNIST_BYCLASS_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 
 def find_system_fonts() -> list[str]:
@@ -24,7 +28,6 @@ def find_system_fonts() -> list[str]:
 
 
 def generate_random_expression() -> str:
-    """Generate realistic mixed strings: math equations, alphanumeric codes, or words."""
     mode = random.choices(["math", "alnum_code", "words"], weights=[0.45, 0.25, 0.30])[0]
 
     if mode == "math":
@@ -65,14 +68,67 @@ def generate_random_expression() -> str:
         return sentence
 
 
-class SyntheticOCRDataset(Dataset):
-    def __init__(self, num_samples: int = 10000, img_height: int = IMG_HEIGHT):
+class HybridOCRDataset(Dataset):
+    """Combines synthetic font-rendered math/text lines with stitched real EMNIST handwritten sequences."""
+
+    def __init__(self, num_samples: int = 10000, img_height: int = IMG_HEIGHT, use_emnist: bool = True, data_dir: str = "data"):
         self.num_samples = num_samples
         self.img_height = img_height
         self.fonts = find_system_fonts()
+        self.emnist_imgs = None
+        self.emnist_labels = None
+
+        if use_emnist:
+            try:
+                ds = datasets.EMNIST(root=data_dir, split="byclass", train=True, download=True)
+                # EMNIST images are transposed by default; fix orientation once in memory
+                self.emnist_imgs = ds.data.numpy().transpose(0, 2, 1)
+                self.emnist_labels = ds.targets.numpy()
+                print(f"Loaded {len(self.emnist_imgs):,} real EMNIST handwritten character samples.")
+            except Exception as e:
+                print(f"[INFO] EMNIST unavailable ({e}); using 100% synthetic font generator.")
 
     def __len__(self) -> int:
         return self.num_samples
+
+    def _render_emnist_sequence(self) -> tuple[np.ndarray, str]:
+        """Stitch 4 to 14 real handwritten characters with random spacing & vertical jitter."""
+        seq_len = random.randint(4, 14)
+        indices = np.random.randint(0, len(self.emnist_imgs), size=seq_len)
+        strips = []
+        chars = []
+
+        for idx in indices:
+            # 15% chance to insert a blank space
+            if chars and chars[-1] != " " and random.random() < 0.15:
+                strips.append(np.zeros((28, random.randint(10, 18)), dtype=np.uint8))
+                chars.append(" ")
+
+            ch_img = self.emnist_imgs[idx]  # 28x28, white ink on black bg
+            ch_char = EMNIST_BYCLASS_CHARS[int(self.emnist_labels[idx])]
+
+            # Crop tight horizontally around ink
+            cols = np.where(ch_img.max(axis=0) > 20)[0]
+            if len(cols) > 0:
+                ch_img = ch_img[:, max(0, cols[0] - 1) : min(28, cols[-1] + 2)]
+
+            # Random vertical shift (-2 to +2 px)
+            shift_y = random.randint(-2, 2)
+            M = np.float32([[1, 0, 0], [0, 1, shift_y]])
+            ch_img = cv2.warpAffine(ch_img, M, (ch_img.shape[1], 28), borderValue=0)
+
+            strips.append(ch_img)
+            strips.append(np.zeros((28, random.randint(0, 4)), dtype=np.uint8))
+            chars.append(ch_char)
+
+        line = np.concatenate(strips, axis=1)
+        # Pad top/bottom to match font vertical margins
+        line = np.pad(line, ((6, 6), (8, 8)), mode="constant", constant_values=0)
+
+        h, w = line.shape
+        new_w = max(16, int(math.ceil((w * (self.img_height / float(h))) / 4.0) * 4))
+        resized = cv2.resize(line, (new_w, self.img_height), interpolation=cv2.INTER_AREA)
+        return resized.astype(np.float32) / 255.0, "".join(chars).strip()
 
     def _render_text_image(self, text: str) -> np.ndarray:
         font_path = random.choice(self.fonts)
@@ -99,7 +155,6 @@ class SyntheticOCRDataset(Dataset):
         img = Image.new("L", (canvas_w, canvas_h), bg_val)
         draw = ImageDraw.Draw(img)
         draw.text((pad_x - bbox[0], pad_y - bbox[1]), text, fill=fg_val, font=font)
-
         arr = np.array(img, dtype=np.uint8)
 
         if random.random() < 0.65:
@@ -119,19 +174,24 @@ class SyntheticOCRDataset(Dataset):
             arr = np.clip(arr.astype(np.float32) + noise, 0, 255).astype(np.uint8)
 
         h, w = arr.shape
-        scale = self.img_height / float(h)
-        new_w = max(16, int(round(w * scale)))
-        new_w = int(math.ceil(new_w / 4.0) * 4)
+        new_w = max(16, int(math.ceil((w * (self.img_height / float(h))) / 4.0) * 4))
         arr = cv2.resize(arr, (new_w, self.img_height), interpolation=cv2.INTER_AREA)
-
         return (255.0 - arr.astype(np.float32)) / 255.0
 
     def __getitem__(self, idx: int):
-        text = generate_random_expression()
-        img = self._render_text_image(text)
+        if self.emnist_imgs is not None and random.random() < 0.40:
+            img, text = self._render_emnist_sequence()
+        else:
+            text = generate_random_expression()
+            img = self._render_text_image(text)
+
         target = torch.tensor(encode_text(text), dtype=torch.long)
         img_tensor = torch.from_numpy(img).unsqueeze(0)
         return img_tensor, target, text
+
+
+# Keep alias for backwards compatibility
+SyntheticOCRDataset = HybridOCRDataset
 
 
 def ctc_collate_fn(batch):
@@ -150,14 +210,3 @@ def ctc_collate_fn(batch):
     concatenated_targets = torch.cat(targets)
 
     return padded_imgs, concatenated_targets, torch.tensor(input_widths, dtype=torch.long), target_lengths, texts
-
-
-if __name__ == "__main__":
-    ds = SyntheticOCRDataset(num_samples=8)
-    Path("data/samples").mkdir(parents=True, exist_ok=True)
-    for i in range(5):
-        img_t, _, label = ds[i]
-        vis = ((1.0 - img_t.squeeze(0).numpy()) * 255).astype(np.uint8)
-        cv2.imwrite(f"data/samples/sample_{i}.png", vis)
-        print(f"Sample {i} | shape={tuple(img_t.shape)} | label='{label}'")
-    print("Saved 5 sample images to data/samples/")
