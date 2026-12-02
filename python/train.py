@@ -23,7 +23,7 @@ def evaluate(model: nn.Module, loader: DataLoader, criterion: nn.Module, device:
             input_lengths = (input_widths // 2).to(device)
             target_lengths = target_lengths.to(device)
 
-            log_probs = model(imgs)
+            log_probs = model(imgs).transpose(0, 1)
             loss = criterion(log_probs, targets, input_lengths, target_lengths)
             total_loss += loss.item()
 
@@ -74,7 +74,7 @@ def main():
         persistent_workers=(args.workers > 0),
     )
 
-    model = CRNN().to(device)
+    model = CRNN(batch_first=True).to(device)
     if num_gpus > 1:
         print(f"Wrapping CRNN in DataParallel across {num_gpus} GPUs")
         model = nn.DataParallel(model, dim=0)
@@ -99,7 +99,7 @@ def main():
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=(device.type == "cuda")):
-                log_probs = model(imgs)
+                log_probs = model(imgs).transpose(0, 1)
                 loss = criterion(log_probs, targets, input_lengths, target_lengths)
 
             scaler.scale(loss).backward()

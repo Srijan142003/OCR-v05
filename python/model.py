@@ -11,7 +11,8 @@ class CRNN(nn.Module):
     Output: (T, B, VOCAB_SIZE) log-probabilities for nn.CTCLoss, where T = W // 2
     """
 
-    def __init__(self, vocab_size: int = VOCAB_SIZE, hidden_size: int = 128):
+    def __init__(self, vocab_size: int = VOCAB_SIZE, hidden_size: int = 128, batch_first: bool = False):
+        self.batch_first = batch_first
         super().__init__()
         self.hidden_size = hidden_size
 
@@ -72,4 +73,5 @@ class CRNN(nn.Module):
 
         rnn_out, _ = self.rnn(features)      # (T, B, hidden_size * 2)
         logits = self.fc(rnn_out)            # (T, B, vocab_size)
-        return nn.functional.log_softmax(logits, dim=-1)
+        log_probs = nn.functional.log_softmax(logits, dim=-1)
+        return log_probs.transpose(0, 1) if self.batch_first else log_probs
